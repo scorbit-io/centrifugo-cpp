@@ -346,6 +346,7 @@ public:
     auto connectedCount() const -> int { return connectedCount_; }
     auto connected() const -> bool { return connected_; }
     auto tokenCallCount() const -> int { return tokenCalls_; }
+    auto refreshReplyCount() const -> int { return refreshReplies_; }
 
 private:
     auto publishRecorded(std::string const &channel, json const &data) -> void
@@ -391,11 +392,24 @@ private:
                 }
             } else if (entry.message == "received message") {
                 recordConnect(entry.fields.value("message", std::string {}), connectSubs_);
+                recordRefreshReplies(entry.fields.value("message", std::string {}));
             } else if (entry.message == "sending message") {
                 recordConnect(entry.fields.value("message", std::string {}), connectRequests_);
             }
         };
         return config;
+    }
+
+    // Counts refresh replies the server accepted.
+    auto recordRefreshReplies(std::string const &message) -> void
+    {
+        auto lines = std::istringstream {message};
+        for (auto line = std::string {}; std::getline(lines, line);) {
+            auto const j = json::parse(line, nullptr, false);
+            if (j.is_object() && j.contains("refresh") && !j.contains("error")) {
+                update([this] { ++refreshReplies_; });
+            }
+        }
     }
 
     // Keeps this channel's subs entry of every connect command or reply.
@@ -443,6 +457,7 @@ private:
     int connectedCount_ {0};
     int notRecoveredLogs_ {0};
     int tokenCalls_ {0};
+    int refreshReplies_ {0};
     std::vector<std::string> received_;
     std::vector<std::uint64_t> offsets_;
     std::vector<int> errorCodes_;
@@ -1752,7 +1767,7 @@ auto testTokenRefreshFailsThenRecovers() -> bool
                       6s};
     h.connect();
     if (!h.waitFor("connected", [&] { return h.connectedCount() >= 1; })
-        || !h.waitFor("refresh retried", [&] { return h.tokenCallCount() >= 4; })) {
+        || !h.waitFor("refresh accepted", [&] { return h.refreshReplyCount() >= 1; })) {
         return false;
     }
     settle();
