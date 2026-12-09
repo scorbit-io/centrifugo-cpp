@@ -57,10 +57,16 @@ Transport::Transport(net::strand<net::io_context::executor_type> const &strand, 
     , rng_ {std::random_device {}()}
     , token_ {config_.token} // config was moved into config_ above
 {
-    connectingSignal_.connect([this](auto const &) { reconnectAttempts_ = 0; });
+    connectingSignal_.connect([this](auto const &) {
+        reconnectAttempts_ = 0;
+        // The lost connection's timers: the next connect reply re-arms them.
+        pingTimer_.cancel();
+        tokenRefreshTimer_.cancel();
+    });
 
     connectedSignal_.connect([this](ConnectResult const &result) {
         clientId_ = result.client;
+        refreshAttempts_ = 0;
 
         if (result.pong) {
             pingInterval_ = chrono::seconds {result.ping} + config_.maxPingDelay;
@@ -172,9 +178,28 @@ auto Transport::send(json const &j, Command &&cmd) -> void
 auto Transport::connect() -> void
 {
     setState(ConnectionState::Connecting, Error {ErrorType::NoError, "connect called"});
+    auto const attempt = ++connectAttempt_;
 
-    if (token_.empty() && !refreshToken()) {
-        return;
+    // Governing: SPEC-0002 REQ "Acquisition Failure Is Retried" (SB-7241)
+    if (token_.empty()) {
+        if (!config_.getToken) {
+            errorSignal_(Error {ErrorType::TransportError,
+                                "getToken must be set to handle token refresh"});
+            disconnect(Error {ErrorType::Unauthorized, "unauthorized"});
+            return;
+        }
+        auto token = acquireToken();
+        // getToken may have disconnected, or disconnected and connected again.
+        if (state_ != ConnectionState::Connecting || attempt != connectAttempt_) {
+            return;
+        }
+        if (!token) {
+            // Armed first, so a disconnect() from onError cancels it.
+            reconnect(token.error());
+            errorSignal_(token.error());
+            return;
+        }
+        token_ = std::move(token).value();
     }
 
     // Recreate the WebSocket stream for reconnection
@@ -241,7 +266,7 @@ auto Transport::reconnect(Error const &error) -> void
     }
     setState(ConnectionState::Connecting, error);
     ++reconnectAttempts_;
-    auto const delay = calculateBackoffDelay();
+    auto const delay = calculateBackoffDelay(reconnectAttempts_);
 
     if (config_.logHandler) {
         config_.logHandler({LogLevel::Debug,
@@ -258,8 +283,8 @@ auto Transport::reconnect(Error const &error) -> void
             errorSignal_(toError(ec));
             return;
         }
-        // Expired just as disconnect() cancelled it: the handler was already queued.
-        if (state_ == ConnectionState::Disconnected) {
+        // Expired just as disconnect() cancelled it, or a newer connect() already succeeded.
+        if (state_ != ConnectionState::Connecting) {
             return;
         }
 
@@ -484,25 +509,18 @@ auto Transport::flush() -> void
     });
 }
 
-auto Transport::refreshToken() -> bool
+auto Transport::acquireToken() -> outcome::result<std::string, Error>
 {
-    if (!config_.getToken) {
-        errorSignal_(
-                Error {ErrorType::TransportError, "getToken must be set to handle token refresh"});
-        disconnect(Error {ErrorType::Unauthorized, "unauthorized"});
-        return false;
-    }
-
-    auto const tokenResult = config_.getToken();
+    auto tokenResult = config_.getToken();
     if (!tokenResult) {
-        errorSignal_(Error {ErrorType::TransportError,
-                            "getToken failed: " + tokenResult.error().message()});
-        disconnect(Error {ErrorType::Unauthorized, "unauthorized"});
-        return false;
+        return Error {ErrorType::TransportError,
+                      "getToken failed: " + tokenResult.error().message()};
     }
-
-    token_ = tokenResult.value();
-    return true;
+    // A connect without a token is a 3501, which ends the session: an empty token means "not yet".
+    if (tokenResult.value().empty()) {
+        return Error {ErrorType::TransportError, "getToken failed: empty token"};
+    }
+    return std::move(tokenResult).value();
 }
 
 auto Transport::closeConnection() -> void
@@ -537,7 +555,12 @@ auto Transport::startTokenRefreshTimer(std::uint32_t ttlSeconds) -> void
         expiryTime -= config_.refreshTokenBeforeExpiry;
     }
 
-    tokenRefreshTimer_.expires_after(expiryTime);
+    armTokenRefresh(expiryTime);
+}
+
+auto Transport::armTokenRefresh(chrono::milliseconds const delay) -> void
+{
+    tokenRefreshTimer_.expires_after(delay);
     tokenRefreshTimer_.async_wait(guarded([this](boost::system::error_code ec) {
         if (ec) {
             if (ec == net::error::operation_aborted) {
@@ -546,16 +569,40 @@ auto Transport::startTokenRefreshTimer(std::uint32_t ttlSeconds) -> void
             errorSignal_(toError(ec));
             return;
         }
-
-        if (!refreshToken()) {
+        // Armed by a connection that was lost: the next connect reply re-arms it.
+        if (state_ != ConnectionState::Connected) {
             return;
         }
 
+        if (!config_.getToken) {
+            errorSignal_(Error {ErrorType::TransportError,
+                                "getToken must be set to handle token refresh"});
+            disconnect(Error {ErrorType::Unauthorized, "unauthorized"});
+            return;
+        }
+
+        // Governing: SPEC-0002 REQ "Acquisition Failure Is Retried" (SB-7241)
+        auto token = acquireToken();
+        // getToken may have disconnected.
+        if (state_ != ConnectionState::Connected) {
+            return;
+        }
+        if (!token) {
+            // The held token is still valid: retry; if it lapses first, the server's expiry
+            // disconnect reconnects.
+            armTokenRefresh(calculateBackoffDelay(++refreshAttempts_));
+            // Armed first, so a disconnect() from onError cancels it.
+            errorSignal_(token.error());
+            return;
+        }
+
+        refreshAttempts_ = 0;
+        token_ = std::move(token).value();
         send(makeCommand(RefreshRequest {token_}));
     }));
 }
 
-auto Transport::calculateBackoffDelay() -> std::chrono::milliseconds
+auto Transport::calculateBackoffDelay(std::uint32_t attempts) -> std::chrono::milliseconds
 {
     using namespace std;
     using namespace chrono;
@@ -566,7 +613,7 @@ auto Transport::calculateBackoffDelay() -> std::chrono::milliseconds
 
     auto const exponentialDelay =
             config_.minReconnectDelay
-            * (BIT_SHIFT_BASE << min(reconnectAttempts_, MAX_EXPONENTIAL_SHIFT));
+            * (BIT_SHIFT_BASE << min(attempts, MAX_EXPONENTIAL_SHIFT));
     auto const cappedDelay = min(exponentialDelay, config_.maxReconnectDelay);
 
     return milliseconds {

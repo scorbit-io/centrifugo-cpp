@@ -44,6 +44,10 @@ auto constexpr SETTLE_TIME = 1500ms;
 auto constexpr RECONNECT_CODE = 3000;
 auto constexpr TERMINAL_CODE = 4500;
 auto constexpr TOKEN_EXPIRED = 109;
+auto constexpr TRANSPORT_ERROR = static_cast<int>(centrifugo::ErrorType::TransportError);
+// TokenParams results that make getToken fail, or return "", instead of fetching a token.
+auto constexpr TOKEN_FAILS = "!fail";
+auto constexpr TOKEN_EMPTY = "!empty";
 
 auto envPort(char const *name, char const *fallback) -> std::string
 {
@@ -141,12 +145,15 @@ class Harness
 public:
     // Token query for the n-th getToken call (1-based); runs on the client's strand.
     // A "channels=" in it overrides the harness channel (jwt-generator takes the first).
+    // TOKEN_FAILS or TOKEN_EMPTY instead makes that call fail or return "".
     using TokenParams = std::function<std::string(int call)>;
 
-    explicit Harness(std::string channel, TokenParams tokenParams = {})
+    explicit Harness(std::string channel, TokenParams tokenParams = {},
+                     std::chrono::seconds refreshLead = 180s)
         : channel_ {std::move(channel)}
         , user_ {"rt-" + uniqueSuffix()}
         , tokenParams_ {std::move(tokenParams)}
+        , refreshLead_ {refreshLead}
         , strand_ {net::make_strand(ioc_)}
         , client_ {strand_, "ws://127.0.0.1:" + CENTRIFUGO_PORT + "/connection/websocket",
                    makeConfig()}
@@ -323,6 +330,8 @@ public:
         return snapshot(&Harness::subscribedChannels_);
     }
     auto tokenCalls() -> int { return snapshot(&Harness::tokenCalls_); }
+    auto connects() -> int { return snapshot(&Harness::connectedCount_); }
+    auto disconnects() -> int { return snapshot(&Harness::disconnectedCount_); }
     auto subscribed() -> int { return snapshot(&Harness::subscribedCount_); }
     auto unsubscribed() -> int { return snapshot(&Harness::unsubscribedCount_); }
     auto publishSendCodes() -> std::vector<int> { return snapshot(&Harness::publishSendCodes_); }
@@ -336,6 +345,7 @@ public:
     auto disconnectedCount() const -> int { return disconnectedCount_; }
     auto connectedCount() const -> int { return connectedCount_; }
     auto connected() const -> bool { return connected_; }
+    auto tokenCallCount() const -> int { return tokenCalls_; }
 
 private:
     auto publishRecorded(std::string const &channel, json const &data) -> void
@@ -354,10 +364,17 @@ private:
     {
         auto config = centrifugo::ClientConfig {};
         config.name = "recovery-test";
+        config.refreshTokenBeforeExpiry = refreshLead_;
         config.getToken = [this]() -> outcome::result<std::string> {
             auto call = 0;
             update([this, &call] { call = ++tokenCalls_; });
             auto const params = tokenParams_ ? tokenParams_(call) : std::string {"seconds=300"};
+            if (params == TOKEN_FAILS) {
+                return std::make_error_code(std::errc::connection_refused);
+            }
+            if (params == TOKEN_EMPTY) {
+                return std::string {};
+            }
             auto const token = httpRequest(http::verb::get, JWT_PORT,
                                            "/token/" + user_ + "?" + params
                                                    + "&channels=" + channel_);
@@ -407,6 +424,7 @@ private:
     std::string channel_;
     std::string user_;
     TokenParams tokenParams_;
+    std::chrono::seconds refreshLead_;
     net::io_context ioc_;
     net::executor_work_guard<net::io_context::executor_type> work_ {ioc_.get_executor()};
     net::strand<net::io_context::executor_type> strand_;
@@ -1679,6 +1697,91 @@ auto testBounceFromSubscribing() -> bool
         && expectCodes(h.snapshot(&SubHarness::errors_), {}, "errors");
 }
 
+// SB-7241: getToken fails, then succeeds: the client connects without another connect().
+auto testTokenFailsThenConnects() -> bool
+{
+    auto const channel = "stream:" + uniqueSuffix();
+    auto h = Harness {channel, [](int call) -> std::string {
+                          return call <= 3 ? TOKEN_FAILS : "seconds=300";
+                      }};
+    h.connect();
+    if (!h.waitFor("connected after getToken failures", [&] { return h.connectedCount() >= 1; })) {
+        return false;
+    }
+    auto const errors = h.errorCodes();
+    return expectCodes({h.tokenCalls()}, {4}, "getToken calls")
+        && expectCodes({static_cast<int>(h.connectRequests().size())}, {1}, "connect commands")
+        && expectCodes({h.disconnects()}, {0}, "onDisconnected")
+        && expectCodes({static_cast<int>(std::count(errors.begin(), errors.end(),
+                                                    TRANSPORT_ERROR))},
+                       {3}, "getToken errors reported");
+}
+
+// SB-7241: an empty token is never sent (Centrifugo would end the session with 3501): retried.
+auto testTokenEmptyRetried() -> bool
+{
+    auto const channel = "stream:" + uniqueSuffix();
+    auto h = Harness {channel, [](int call) -> std::string {
+                          return call <= 2 ? TOKEN_EMPTY : "seconds=300";
+                      }};
+    h.connect();
+    if (!h.waitFor("connected after empty tokens", [&] { return h.connectedCount() >= 1; })) {
+        return false;
+    }
+    auto const errors = h.errorCodes();
+    return expectCodes({h.tokenCalls()}, {3}, "getToken calls")
+        && expectCodes({static_cast<int>(h.connectRequests().size())}, {1}, "connect commands")
+        && expectCodes({h.disconnects()}, {0}, "onDisconnected")
+        && expectCodes({static_cast<int>(std::count(errors.begin(), errors.end(),
+                                                    TRANSPORT_ERROR))},
+                       {2}, "empty tokens reported");
+}
+
+// SB-7241: getToken fails at refresh time: the connection stays up and the refresh is retried
+// while the held token is still valid (refresh at 2 s, expiry at 8 s).
+auto testTokenRefreshFailsThenRecovers() -> bool
+{
+    auto const channel = "stream:" + uniqueSuffix();
+    auto h = Harness {channel,
+                      [](int call) -> std::string {
+                          if (call == 1) {
+                              return "seconds=8";
+                          }
+                          return call <= 3 ? TOKEN_FAILS : "seconds=300";
+                      },
+                      6s};
+    h.connect();
+    if (!h.waitFor("connected", [&] { return h.connectedCount() >= 1; })
+        || !h.waitFor("refresh retried", [&] { return h.tokenCallCount() >= 4; })) {
+        return false;
+    }
+    settle();
+    auto const errors = h.errorCodes();
+    return expectCodes({h.connects()}, {1}, "onConnected")
+        && expectCodes({h.disconnects()}, {0}, "onDisconnected")
+        && expectCodes({h.tokenCalls()}, {4}, "getToken calls")
+        && expectCodes({static_cast<int>(std::count(errors.begin(), errors.end(),
+                                                    TRANSPORT_ERROR))},
+                       {2}, "refresh failures reported");
+}
+
+// A server's terminal 35xx still ends the session: no reconnect, no getToken. A regression guard:
+// it passes before SB-7241 too.
+auto testTerminal35xxEndsSession() -> bool
+{
+    auto const channel = "stream:" + uniqueSuffix();
+    auto h = Harness {channel};
+    h.connect();
+    if (!h.waitFor("connected", [&] { return h.connectedCount() >= 1; })
+        || !apiDisconnect(h.user(), 3501)
+        || !h.waitFor("terminal disconnect", [&] { return h.disconnectedCount() >= 1; })) {
+        return false;
+    }
+    std::this_thread::sleep_for(2s); // several reconnect delays
+    return expectCodes({h.connects()}, {1}, "onConnected")
+        && expectCodes({h.tokenCalls()}, {1}, "getToken calls");
+}
+
 // A client whose TCP connect never completes: 192.0.2.1 (TEST-NET-1) is never routed back.
 class BlackholeClient
 {
@@ -1941,6 +2044,10 @@ auto main(int argc, char **argv) -> int
             {"lifecycle: reconnected while connecting", testReconnectWhileConnecting},
             {"lifecycle: rebuilt twice while connecting", testRebuildWhileConnecting},
             {"lifecycle: disconnect before the resolve completes", testDisconnectBeforeResolve},
+            {"token: getToken fails, then connects", testTokenFailsThenConnects},
+            {"token: empty token is retried, never sent", testTokenEmptyRetried},
+            {"token: refresh fails, then recovers", testTokenRefreshFailsThenRecovers},
+            {"token: terminal 3501 ends the session", testTerminal35xxEndsSession},
     };
     auto failed = 0;
     for (auto const &[name, test] : tests) {

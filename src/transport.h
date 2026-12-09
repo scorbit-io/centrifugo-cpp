@@ -129,11 +129,13 @@ private:
     auto handleReceivedMsg(json const &json) -> void;
     auto sendConnectCmd() -> void;
     auto flush() -> void;
-    auto refreshToken() -> bool;
+    // getToken's token; a failure or an empty token is an Error, retried by the caller.
+    auto acquireToken() -> outcome::result<std::string, Error>;
     auto closeConnection() -> void;
     auto startPingTimer() -> void;
     auto startTokenRefreshTimer(std::uint32_t ttlSeconds) -> void;
-    auto calculateBackoffDelay() -> std::chrono::milliseconds;
+    auto armTokenRefresh(chrono::milliseconds delay) -> void;
+    auto calculateBackoffDelay(std::uint32_t attempts) -> std::chrono::milliseconds;
 
     template<typename F>
     auto withWs(F &&func) -> decltype(auto)
@@ -229,6 +231,9 @@ private:
     std::string clientId_;
     chrono::seconds pingInterval_;
     std::uint32_t reconnectAttempts_ = 0;
+    std::uint32_t refreshAttempts_ = 0;
+    // Bumped by each connect(): tells a getToken that started another connect from this one.
+    std::uint64_t connectAttempt_ = 0;
     std::unordered_map<std::uint32_t, Command> sentCommands_;
     // Ids of connect and refresh commands: only their 109 replies mean the connection token.
     std::unordered_set<std::uint32_t> connectionCommands_;
