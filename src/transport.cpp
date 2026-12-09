@@ -275,7 +275,7 @@ auto Transport::reconnect(Error const &error) -> void
     }
 
     reconnectTimer_.expires_after(delay);
-    reconnectTimer_.async_wait(guarded([this](beast::error_code ec) {
+    reconnectTimer_.async_wait(guarded([this, attempt = connectAttempt_](beast::error_code ec) {
         if (ec) {
             if (ec == net::error::operation_aborted) {
                 return;
@@ -283,8 +283,8 @@ auto Transport::reconnect(Error const &error) -> void
             errorSignal_(toError(ec));
             return;
         }
-        // Expired just as disconnect() cancelled it, or a newer connect() already succeeded.
-        if (state_ != ConnectionState::Connecting) {
+        // Expired just as disconnect() cancelled it, or a newer connect() has taken over.
+        if (state_ != ConnectionState::Connecting || attempt != connectAttempt_) {
             return;
         }
 
